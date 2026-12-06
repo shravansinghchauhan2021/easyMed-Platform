@@ -1,19 +1,33 @@
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
 venv/
 .venv/
 env/
-.env
-*.db
-!medical_platform.db  # Keep the main DB schema if empty/test data, or remove this line to exclude all DBs
 
-# IDE
+# SECRETS - never commit these
+.env
+.env.*
+!.env.example
+config.json
+*.keystore
+*.jks
+keystore.properties
+local.properties
+
+# Databases and user data (patient data must never be in Git)
+*.db
+*.sqlite
+*.sqlite3
+uploads/
+
+# IDE / system
 .idea/
 .vscode/
 *.swp
 *.bak
+.DS_Store
+Thumbs.db
 
 # Android
 .gradle/
@@ -21,20 +35,8 @@ build/
 captures/
 *.apk
 *.aab
-local.properties
 .cxx/
-*.keystore
-!debug.keystore
 
-# System
-.DS_Store
-Thumbs.db
-
-# Uploads & Data
-uploads/
-*.db
-!medical_platform.db
-
-# Gemini / Brain
+# Tools
 .gemini/
 brain/

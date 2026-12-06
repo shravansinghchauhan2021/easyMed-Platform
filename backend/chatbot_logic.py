@@ -48,6 +48,13 @@ def db_execute(conn, query, args=()):
     else:
         return conn.execute(query, args)
 
+def fetch_patient_by_id(patient_id):
+    """Fetch one patient by primary key (exact, no name guessing)."""
+    conn = get_db_connection()
+    patient = db_execute(conn, "SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+    conn.close()
+    return dict(patient) if patient else None
+
 def fetch_patient_data(patient_name):
     """Fetch patient details by name matching."""
     conn = get_db_connection()
@@ -322,7 +329,7 @@ def suggest_specialist_chatbot(symptoms):
 
 USER_SESSIONS = {}
 
-def process_chatbot_query(user_query, current_user_id, patient_id=None):
+def process_chatbot_query(user_query, current_user_id, patient_id=None, allowed_patient_ids=None):
     system_context = """
     You are an intelligent Medical Assistant for easyMed - a Multi-Specialty Telemedicine Platform.
     You have access to specialists across Neurology, Cardiology, Dermatology, Oncology, Nephrology, and Pulmonology.
@@ -333,6 +340,10 @@ def process_chatbot_query(user_query, current_user_id, patient_id=None):
     conn = get_db_connection()
     patients_list = db_execute(conn, "SELECT id, patient_name FROM patients").fetchall()
     conn.close()
+    # SECURITY: the chatbot may only talk about patients this user is allowed to see
+    if allowed_patient_ids is not None:
+        _allowed = set(allowed_patient_ids)
+        patients_list = [p for p in patients_list if p['id'] in _allowed]
 
     mentioned_patient = None
     # 1. Try to match by explicit name
@@ -360,7 +371,8 @@ def process_chatbot_query(user_query, current_user_id, patient_id=None):
                 mentioned_patient = USER_SESSIONS[current_user_id]
 
     if mentioned_patient:
-        patient_data = fetch_patient_data(mentioned_patient)
+        _match = next((p for p in patients_list if p['patient_name'] == mentioned_patient), None)
+        patient_data = fetch_patient_by_id(_match['id']) if _match else None
         if patient_data:
             if any(word in user_query.lower() for word in ["summarize", "conversation", "report", "conclusion", "final"]):
                 messages = fetch_conversation_history(patient_data['id'])
@@ -411,6 +423,8 @@ def process_chatbot_query(user_query, current_user_id, patient_id=None):
             
     if "pending" in user_query.lower():
         cases = fetch_cases_by_criteria("status", "Pending")
+        if allowed_patient_ids is not None:
+            cases = [c for c in cases if c.get('id') in set(allowed_patient_ids)]
         if not cases: return "No pending cases."
         return "Pending Cases:\n" + "\n".join([f"- **{c['patient_name']}** ({c['specialist_type']})" for c in cases])
 

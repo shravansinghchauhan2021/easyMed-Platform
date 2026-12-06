@@ -204,7 +204,8 @@ def init_db():
     for table_sql in [
         f'CREATE TABLE IF NOT EXISTS messages (id {pk_style}, patient_id INTEGER, sender_id INTEGER, message TEXT, file_path TEXT, timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP)',
         f'CREATE TABLE IF NOT EXISTS notifications (id {pk_style}, user_id INTEGER, patient_id INTEGER, message TEXT, link TEXT, read_status BOOLEAN DEFAULT FALSE, timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP)',
-        f'CREATE TABLE IF NOT EXISTS medical_images (id {pk_style}, patient_id INTEGER, file_path TEXT, modality TEXT, sequence_type TEXT, uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'
+        f'CREATE TABLE IF NOT EXISTS medical_images (id {pk_style}, patient_id INTEGER, file_path TEXT, modality TEXT, sequence_type TEXT, uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)',
+        f'CREATE TABLE IF NOT EXISTS otp_codes (id {pk_style}, mobile TEXT, purpose TEXT, code_hash TEXT, expires_at BIGINT, attempts INTEGER DEFAULT 0, created_at BIGINT)'
     ]:
         db_execute(conn, table_sql)
         conn.commit()
@@ -452,6 +453,8 @@ def safe_init_db():
             print(">>> [LAZY INIT] Verifying database schema...", flush=True)
             init_db()
             _db_initialized = True
+            if not ENABLE_DEMO_ACCOUNTS:
+                disable_demo_accounts()
         except Exception as e:
             print(f">>> [ERROR] Lazy Init Failed: {e}", flush=True)
 
@@ -475,13 +478,45 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 
 app = Flask(__name__)
-safe_init_db()  # ACTIVATE SELF-HEALING DATABASE ON STARTUP
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'dev_key_123')
+import secrets, hmac, hashlib, re
+from datetime import timedelta
+
+# SECURITY: the secret key signs login cookies. It must come from the environment and never be in Git.
+_secret = os.getenv('SECRET_KEY', '').strip()
+if not _secret:
+    _secret = secrets.token_hex(32)
+    print(">>> [SECURITY WARNING] SECRET_KEY is not set. Using a temporary random key; "
+          "all users are logged out on every restart. Set SECRET_KEY in the environment.", flush=True)
+app.config['SECRET_KEY'] = _secret
+app.secret_key = _secret
+_IS_PROD = bool(os.environ.get('RENDER')) or os.getenv('FORCE_SECURE_COOKIES', '').lower() == 'true'
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=_IS_PROD,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    MAX_CONTENT_LENGTH=50 * 1024 * 1024,   # 50 MB upload limit
+)
+ENABLE_DEMO_ACCOUNTS = os.getenv('ENABLE_DEMO_ACCOUNTS', '').lower() == 'true'
+ALLOW_OTP_CONSOLE_FALLBACK = os.getenv('ALLOW_OTP_CONSOLE_FALLBACK', '').lower() == 'true'  # local dev only
 app.before_request(safe_init_db)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
-app.secret_key = 'super_secret_medical_key_for_dev'
-CORS(app)
-socketio = SocketIO(app, cors_allowed_origins="*")
+# The app and its Android WebView are same-origin, so cross-origin access (CORS) is not enabled.
+# Set ALLOWED_ORIGINS (comma separated) only if a separate frontend is ever added.
+_origins = [o.strip() for o in os.getenv('ALLOWED_ORIGINS', '').split(',') if o.strip()]
+socketio = SocketIO(app, cors_allowed_origins=_origins or None)
+
+
+@app.after_request
+def add_security_headers(resp):
+    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    resp.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    resp.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    if _IS_PROD:
+        resp.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+    if 'user_id' in session and not request.path.startswith('/static'):
+        resp.headers['Cache-Control'] = 'no-store'   # do not cache patient data in browsers/proxies
+    return resp
 
 # --- Self-Ping / Keep-Alive System ---
 def keep_alive(url):
@@ -533,18 +568,202 @@ def inject_global_notifications():
 
 UPLOAD_FOLDER = 'uploads'
 IMAGING_FOLDER = os.path.join(UPLOAD_FOLDER, 'imaging')
-ALLOWED_EXTENSIONS = {'txt', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'rar', 'csv', 'mp4', 'mov', 'avi', 'dcm', 'edf'}
+# SECURITY: only document / image / medical-data types (no archives, no office macros, no video)
+ALLOWED_EXTENSIONS = {'txt', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'csv', 'docx', 'dcm', 'edf'}
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 app.config['IMAGING_FOLDER'] = IMAGING_FOLDER
 
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(IMAGING_FOLDER, exist_ok=True)
 
-FAST2SMS_API_KEY = 'CqjKpBhzOQWFb2H4mkYRouv08LxMfDtl16ZaGUTISA9ngXNrwy5TRbSlhIeWMPaAq3nfOpZygLX8Jzvi'
+FAST2SMS_API_KEY = os.getenv('FAST2SMS_API_KEY', '').strip()
 SPECIALIST_ROLES = ['Neurologist', 'Cardiologist', 'Dermatologist', 'Oncologist', 'Nephrologist', 'Pulmonologist']
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+# =====================================================================================
+# SECURITY HELPERS (access control, OTP, login throttling)
+# =====================================================================================
+def current_user_id():
+    return session.get('user_id')
+
+
+def user_can_access_patient(conn, patient):
+    """True only if the logged-in user is genuinely involved in this case."""
+    if not patient or 'user_id' not in session:
+        return False
+    uid, prof = session['user_id'], session.get('profession')
+    if prof == 'Rural Doctor':
+        return patient['rural_doctor_id'] == uid
+    if prof == 'Patient':
+        return patient['patient_user_id'] == uid
+    if prof in SPECIALIST_ROLES:
+        if patient['specialist_id'] == uid:
+            return True
+        # a specialist may see an unassigned pending case of their own specialty
+        return (patient['specialist_id'] is None and patient['status'] == 'Pending'
+                and patient['specialist_type'] == prof)
+    return False
+
+
+def get_accessible_patient(conn, patient_id):
+    patient = db_execute(conn, 'SELECT * FROM patients WHERE id = ?', (patient_id,)).fetchone()
+    return patient if user_can_access_patient(conn, patient) else None
+
+
+def accessible_patient_ids(conn):
+    """IDs of every patient case the logged-in user may see (used by the chatbot)."""
+    rows = db_execute(conn, 'SELECT * FROM patients').fetchall()
+    return [r['id'] for r in rows if user_can_access_patient(conn, r)]
+
+
+def user_can_access_file(conn, filename):
+    """A stored file may be opened only by someone allowed to see the case it belongs to."""
+    filename = os.path.basename(filename or '')
+    if not filename:
+        return False
+    patient_ids = set()
+    queries = [
+        'SELECT id AS pid FROM patients WHERE report_file = ?',
+        'SELECT id AS pid FROM patients WHERE report_file_path = ?',
+        'SELECT patient_id AS pid FROM messages WHERE file_path = ?',
+        'SELECT patient_id AS pid FROM medical_images WHERE file_path = ?',
+    ]
+    for q in queries:
+        try:
+            for row in db_execute(conn, q, (filename,)).fetchall():
+                if row['pid'] is not None:
+                    patient_ids.add(row['pid'])
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    for pid in patient_ids:
+        patient = db_execute(conn, 'SELECT * FROM patients WHERE id = ?', (pid,)).fetchone()
+        if user_can_access_patient(conn, patient):
+            return True
+    return False
+
+
+# ---- login throttling (in memory: per IP + username) ----
+_LOGIN_FAILS = {}
+LOGIN_MAX_FAILS = 5
+LOGIN_WINDOW_SECONDS = 600
+
+
+def _login_key(username):
+    return (request.remote_addr or '?', (username or '').lower())
+
+
+def login_is_blocked(username):
+    rec = _LOGIN_FAILS.get(_login_key(username))
+    if not rec:
+        return False
+    count, first = rec
+    if time.time() - first > LOGIN_WINDOW_SECONDS:
+        _LOGIN_FAILS.pop(_login_key(username), None)
+        return False
+    return count >= LOGIN_MAX_FAILS
+
+
+def login_record_failure(username):
+    key = _login_key(username)
+    count, first = _LOGIN_FAILS.get(key, (0, time.time()))
+    if time.time() - first > LOGIN_WINDOW_SECONDS:
+        count, first = 0, time.time()
+    _LOGIN_FAILS[key] = (count + 1, first)
+
+
+def login_clear_failures(username):
+    _LOGIN_FAILS.pop(_login_key(username), None)
+
+
+# ---- OTP: stored server-side as a keyed hash, 5-minute expiry, 5 attempts, 30-second resend gap ----
+OTP_TTL_SECONDS = 300
+OTP_MAX_ATTEMPTS = 5
+OTP_RESEND_SECONDS = 30
+_MOBILE_RE = re.compile(r'^\d{10,15}$')
+
+
+def normalize_mobile(raw):
+    digits = re.sub(r'\D', '', raw or '')
+    if len(digits) == 12 and digits.startswith('91'):
+        digits = digits[2:]
+    return digits if _MOBILE_RE.match(digits) else None
+
+
+def _otp_hash(mobile, purpose, code):
+    msg = f"{mobile}|{purpose}|{code}".encode()
+    return hmac.new(app.secret_key.encode(), msg, hashlib.sha256).hexdigest()
+
+
+def issue_otp(mobile, purpose):
+    """Returns (code, error_message). The code itself is never stored, only a keyed hash."""
+    now = int(time.time())
+    conn = get_db_connection()
+    try:
+        last = db_execute(conn, 'SELECT created_at FROM otp_codes WHERE mobile = ? AND purpose = ? ORDER BY id DESC',
+                          (mobile, purpose)).fetchone()
+        if last and now - int(last['created_at']) < OTP_RESEND_SECONDS:
+            return None, f"Please wait {OTP_RESEND_SECONDS} seconds before requesting another OTP."
+        db_execute(conn, 'DELETE FROM otp_codes WHERE mobile = ? AND purpose = ?', (mobile, purpose))
+        code = str(secrets.randbelow(900000) + 100000)
+        db_execute(conn, 'INSERT INTO otp_codes (mobile, purpose, code_hash, expires_at, attempts, created_at) VALUES (?, ?, ?, ?, 0, ?)',
+                   (mobile, purpose, _otp_hash(mobile, purpose, code), now + OTP_TTL_SECONDS, now))
+        conn.commit()
+        return code, None
+    finally:
+        conn.close()
+
+
+def verify_otp(mobile, purpose, code):
+    now = int(time.time())
+    conn = get_db_connection()
+    try:
+        row = db_execute(conn, 'SELECT * FROM otp_codes WHERE mobile = ? AND purpose = ? ORDER BY id DESC', (mobile, purpose)).fetchone()
+        if not row:
+            return False
+        if now > int(row['expires_at']) or int(row['attempts']) >= OTP_MAX_ATTEMPTS:
+            db_execute(conn, 'DELETE FROM otp_codes WHERE id = ?', (row['id'],))
+            conn.commit()
+            return False
+        if hmac.compare_digest(row['code_hash'], _otp_hash(mobile, purpose, (code or '').strip())):
+            db_execute(conn, 'DELETE FROM otp_codes WHERE id = ?', (row['id'],))
+            conn.commit()
+            return True
+        db_execute(conn, 'UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?', (row['id'],))
+        conn.commit()
+        return False
+    finally:
+        conn.close()
+
+
+def deliver_otp(mobile, code, label):
+    """Send the OTP by SMS. Never logs the code unless explicit local-dev mode is on."""
+    response = send_sms(mobile, f"Your easyMed {label} OTP is: {code}. Valid for 5 minutes. Do not share it.")
+    if response and response.get('return'):
+        return True
+    if ALLOW_OTP_CONSOLE_FALLBACK:
+        print(f">>> [DEV ONLY] OTP for {mobile}: {code}", flush=True)
+        return True
+    return False
+
+
+def disable_demo_accounts():
+    """Demo logins with a published password must not exist in production."""
+    try:
+        conn = get_db_connection()
+        junk = generate_password_hash(secrets.token_hex(32))
+        for name in ('demo_rural', 'demo_specialist', 'demo_patient', 'demo_cdss'):
+            db_execute(conn, 'UPDATE users SET password = ? WHERE LOWER(username) = ?', (junk, name))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f">>> [SECURITY] could not disable demo accounts: {e}", flush=True)
+
 
 def send_sms(mobile_number, otp_message):
     url = "https://www.fast2sms.com/dev/bulkV2"
@@ -714,6 +933,10 @@ def login():
                 flash('Please enter both username and password.', 'error')
                 return render_template('login.html')
 
+            if login_is_blocked(username):
+                flash('Too many failed attempts. Please wait 10 minutes and try again.', 'error')
+                return render_template('login.html')
+
             # --- Dynamic Demo Account Creation / Provisioning at login time ---
             demo_accounts = {
                 'demo_rural': ('Rural Doctor', 'demo_password_123', '555-010-0001'),
@@ -723,7 +946,7 @@ def login():
             }
             
             clean_user_key = username.lower()
-            if clean_user_key in demo_accounts:
+            if ENABLE_DEMO_ACCOUNTS and clean_user_key in demo_accounts:
                 expected_prof, expected_pwd, mobile = demo_accounts[clean_user_key]
                 if password == expected_pwd:
                     conn = get_db_connection()
@@ -754,6 +977,9 @@ def login():
             conn.close()
 
             if user and check_password_hash(user['password'], password):
+                login_clear_failures(username)
+                session.clear()          # new session on login (prevents session fixation)
+                session.permanent = True
                 session['user_id'] = user['id']
                 session['username'] = user['username']
                 session['profession'] = user['profession']
@@ -777,12 +1003,13 @@ def login():
                 else:
                     return redirect(url_for('dashboard')) # fallback
             else:
+                login_record_failure(username)
                 flash('Invalid username or password. Please try again.', 'error')
-        except Exception as e:
+        except Exception:
             import traceback
-            tb_str = traceback.format_exc()
-            print(f">>> [LOGIN ROUTE FATAL ERROR] {tb_str}", flush=True)
-            return f"<h3>Login Fatal Error Exception Traceback:</h3><pre>{tb_str}</pre>", 500
+            print(f">>> [LOGIN ROUTE ERROR] {traceback.format_exc()}", flush=True)   # details stay in the server log only
+            flash('Something went wrong. Please try again.', 'error')
+            return render_template('login.html'), 500
 
     return render_template('login.html')
 
@@ -849,8 +1076,24 @@ def delete_account():
         # 2. Delete messages sent by user
         db_execute(conn, "DELETE FROM messages WHERE sender_id = ?", (user_id,))
         
-        # 3. If Patient, delete patient record
+        # 3. If Patient: delete their cases together with every message, image and uploaded file of those cases
         if profession == 'Patient':
+            case_rows = db_execute(conn, "SELECT id, report_file, report_file_path FROM patients WHERE patient_user_id = ?", (user_id,)).fetchall()
+            for case in case_rows:
+                pid = case['id']
+                files = [case['report_file'], case['report_file_path']]
+                files += [r['file_path'] for r in db_execute(conn, "SELECT file_path FROM medical_images WHERE patient_id = ?", (pid,)).fetchall()]
+                files += [r['file_path'] for r in db_execute(conn, "SELECT file_path FROM messages WHERE patient_id = ? AND file_path IS NOT NULL", (pid,)).fetchall()]
+                db_execute(conn, "DELETE FROM messages WHERE patient_id = ?", (pid,))
+                db_execute(conn, "DELETE FROM medical_images WHERE patient_id = ?", (pid,))
+                db_execute(conn, "DELETE FROM notifications WHERE patient_id = ?", (pid,))
+                for fname in files:
+                    if fname:
+                        for folder in (app.config['UPLOAD_FOLDER'], app.config['IMAGING_FOLDER']):
+                            fp = os.path.join(folder, os.path.basename(fname))
+                            if os.path.isfile(fp):
+                                try: os.remove(fp)
+                                except OSError: pass
             db_execute(conn, "DELETE FROM patients WHERE patient_user_id = ?", (user_id,))
             
         # 4. If Doctor, handle assigned patients (optional: could delete or unassign)
@@ -883,11 +1126,13 @@ def register():
             flash('OTP is required.', 'error')
             return render_template('register.html', username=username, profession=profession, mobile=mobile_number)
 
-        # Verify OTP
-        session_otp = session.get('registration_otp')
-        session_mobile = session.get('registration_mobile')
+        mobile_key = normalize_mobile(mobile_number)
+        if profession not in (['Patient', 'Rural Doctor', 'Clinical Decision Support'] + SPECIALIST_ROLES) or len(password) < 8:
+            flash('Choose a valid profession and a password of at least 8 characters.', 'error')
+            return render_template('register.html', username=username, profession=profession, mobile=mobile_number)
 
-        if session_otp and str(session_otp) == str(entered_otp) and session_mobile == mobile_number:
+        # Verify OTP (server-side, expiring, attempt-limited)
+        if mobile_key and verify_otp(mobile_key, 'registration', entered_otp):
             # OTP is correct
             hashed_password = generate_password_hash(password)
             
@@ -904,10 +1149,6 @@ def register():
                 
                 conn.commit()
                 conn.close()
-                
-                # Clear session variables
-                session.pop('registration_otp', None)
-                session.pop('registration_mobile', None)
                 
                 flash('Registration successful! Please login.', 'success')
                 return redirect(url_for('login'))
@@ -929,45 +1170,28 @@ def send_registration_otp():
         print(">>> Error: No JSON data received in OTP request", flush=True)
         return jsonify({'success': False, 'message': 'Invalid request data'})
     
-    mobile = data.get('mobile')
-    
+    raw_mobile = (data.get('mobile') or '').strip()
+    mobile = normalize_mobile(raw_mobile)
     if not mobile:
-        return jsonify({'success': False, 'message': 'Mobile number is required'})
+        return jsonify({'success': False, 'message': 'Enter a valid mobile number'})
 
     # Check if mobile already exists
     try:
         conn = get_db_connection()
-        user = db_execute(conn, 'SELECT id FROM users WHERE mobile_number = ?', (mobile,)).fetchone()
+        user = db_execute(conn, 'SELECT id FROM users WHERE mobile_number = ?', (raw_mobile,)).fetchone()
         conn.close()
         if user:
             return jsonify({'success': False, 'message': 'Mobile number already registered'})
     except Exception as e:
         print(f"DATABASE ERROR in send_registration_otp: {e}", flush=True)
-        # Fallback: Proceed even if DB check fails, or inform user
+        return jsonify({'success': False, 'message': 'Server error. Please try again.'})
 
-    # Generate OTP
-    otp = random.randint(100000, 999999)
-    session['registration_otp'] = otp
-    session['registration_mobile'] = mobile
-
-    # Always print OTP to the terminal for debugging, regardless of SMS success
-    print(f"\n{'*'*40}")
-    print(f"DEBUG OTP for {mobile} (Registration): {otp}")
-    print(f"{'*'*40}\n", flush=True)
-
-    # Send actual SMS
-    message = f"Your Telemedicine Registration OTP is: {otp}"
-    response = send_sms(mobile, message)
-    
-    if response and response.get('return'):
+    code, err = issue_otp(mobile, 'registration')
+    if err:
+        return jsonify({'success': False, 'message': err})
+    if deliver_otp(mobile, code, 'registration'):
         return jsonify({'success': True, 'message': 'OTP sent successfully'})
-    else:
-        # Fallback to console print if API fails (good for development until key is added)
-        print(f"\n{'='*40}")
-        print(f"SIMULATED SMS to {mobile} (Fast2SMS API failed or key missing)")
-        print(f"Your Telemedicine Registration OTP is: {otp}")
-        print(f"{'='*40}\n")
-        return jsonify({'success': True, 'message': 'OTP sent (Check terminal if SMS failed)'})
+    return jsonify({'success': False, 'message': 'Could not send the SMS right now. Please try again later.'})
 
 @app.route('/forgot_password', methods=['GET', 'POST'])
 def forgot_password():
@@ -979,15 +1203,12 @@ def forgot_password():
             flash('OTP is required.', 'error')
             return render_template('forgot_password.html', mobile=mobile_number)
 
-        # Verify OTP
-        session_otp = session.get('forgot_otp')
-        session_mobile = session.get('forgot_mobile')
-
-        if session_otp and str(session_otp) == str(entered_otp) and session_mobile == mobile_number:
+        mobile_number = mobile_number.strip()
+        mobile_key = normalize_mobile(mobile_number)
+        if mobile_key and verify_otp(mobile_key, 'forgot', entered_otp):
             # OTP correct, allow resetting password
             session['reset_mobile'] = mobile_number
-            session.pop('forgot_otp', None)
-            session.pop('forgot_mobile', None)
+            session['reset_until'] = int(time.time()) + 600   # reset window: 10 minutes
             
             flash('OTP verified. Please enter your new password.', 'success')
             return redirect(url_for('reset_password'))
@@ -999,56 +1220,38 @@ def forgot_password():
 
 @app.route('/api/send_forgot_otp', methods=['POST'])
 def send_forgot_otp():
-    data = request.get_json()
-    mobile = data.get('mobile')
-    
+    data = request.get_json(silent=True) or {}
+    raw_mobile = (data.get('mobile') or '').strip()
+    mobile = normalize_mobile(raw_mobile)
     if not mobile:
-        return jsonify({'success': False, 'message': 'Mobile number is required'})
+        return jsonify({'success': False, 'message': 'Enter a valid mobile number'})
 
-    # Check if mobile exists
     conn = get_db_connection()
-    user = db_execute(conn, 'SELECT id FROM users WHERE mobile_number = ?', (mobile,)).fetchone()
+    user = db_execute(conn, 'SELECT id FROM users WHERE mobile_number = ?', (raw_mobile,)).fetchone()
     conn.close()
 
-    if not user:
-        return jsonify({'success': False, 'message': 'Mobile number not found'})
-
-    # Generate OTP
-    otp = random.randint(100000, 999999)
-    session['forgot_otp'] = otp
-    session['forgot_mobile'] = mobile
-
-    # Always print OTP to the terminal for debugging, regardless of SMS success
-    print(f"\n{'*'*40}")
-    print(f"DEBUG OTP for {mobile} (Password Reset): {otp}")
-    print(f"{'*'*40}\n", flush=True)
-
-    # Send actual SMS
-    message = f"Your Telemedicine Password Reset OTP is: {otp}"
-    response = send_sms(mobile, message)
-
-    if response and response.get('return'):
-        return jsonify({'success': True, 'message': 'OTP sent successfully'})
-    else:
-        # Fallback to console print if API fails (good for development until key is added)
-        print(f"\n{'='*40}")
-        print(f"SIMULATED SMS to {mobile} (Fast2SMS API failed or key missing)")
-        print(f"Your Telemedicine Password Reset OTP is: {otp}")
-        print(f"{'='*40}\n")
-        return jsonify({'success': True, 'message': 'OTP sent (Check terminal if SMS failed)'})
+    if user:
+        code, err = issue_otp(mobile, 'forgot')
+        if err:
+            return jsonify({'success': False, 'message': err})
+        if not deliver_otp(mobile, code, 'password reset'):
+            return jsonify({'success': False, 'message': 'Could not send the SMS right now. Please try again later.'})
+    # Same answer whether or not the number exists, so attackers cannot discover registered numbers
+    return jsonify({'success': True, 'message': 'If this number is registered, an OTP has been sent.'})
 
 @app.route('/reset_password', methods=['GET', 'POST'])
 def reset_password():
-    if 'reset_mobile' not in session:
-        flash('Unauthorized access. Please verify your mobile number first.', 'error')
+    if 'reset_mobile' not in session or int(session.get('reset_until', 0)) < int(time.time()):
+        session.pop('reset_mobile', None)
+        flash('Unauthorized access or expired session. Please verify your mobile number first.', 'error')
         return redirect(url_for('forgot_password'))
 
     if request.method == 'POST':
         new_password = request.form['password']
         confirm_password = request.form['confirm_password']
 
-        if new_password != confirm_password:
-            flash('Passwords do not match.', 'error')
+        if new_password != confirm_password or len(new_password) < 8:
+            flash('Passwords must match and be at least 8 characters.', 'error')
             return render_template('reset_password.html')
 
         hashed_password = generate_password_hash(new_password)
@@ -1060,6 +1263,7 @@ def reset_password():
         conn.close()
 
         session.pop('reset_mobile', None)
+        session.pop('reset_until', None)
         flash('Password reset successful. You can now login.', 'success')
         return redirect(url_for('login'))
 
@@ -1471,8 +1675,13 @@ def add_patient():
 
 @app.route('/upload_imaging/<int:patient_id>', methods=['POST'])
 def upload_imaging(patient_id):
-    if 'user_id' not in session:
+    if 'user_id' not in session or session.get('profession') == 'Patient':
         return jsonify({'success': False, 'message': 'Unauthorized'}), 401
+    _c = get_db_connection()
+    _ok = get_accessible_patient(_c, patient_id) is not None
+    _c.close()
+    if not _ok:
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
         
     if 'imaging_file' not in request.files:
         return jsonify({'success': False, 'message': 'No file part'}), 400
@@ -1505,8 +1714,13 @@ def upload_imaging(patient_id):
 def delete_patient(patient_id):
     if 'user_id' not in session:
         return redirect(url_for('login'))
-        
+
     conn = get_db_connection()
+    _p = db_execute(conn, 'SELECT * FROM patients WHERE id = ?', (patient_id,)).fetchone()
+    if not _p or session.get('profession') == 'Patient' or not user_can_access_patient(conn, _p):
+        conn.close()
+        flash('You are not allowed to delete this case.', 'error')
+        return redirect(url_for('dashboard'))
     db_execute(conn, 'DELETE FROM patients WHERE id = ?', (patient_id,))
     db_execute(conn, 'DELETE FROM messages WHERE patient_id = ?', (patient_id,))
     db_execute(conn, 'DELETE FROM notifications WHERE patient_id = ?', (patient_id,))
@@ -1523,26 +1737,29 @@ def delete_patient(patient_id):
 def serve_medical_file(filename):
     if 'user_id' not in session:
         return redirect(url_for('login'))
-    
-    # Check imaging folder first
-    imaging_path = os.path.join(app.config['IMAGING_FOLDER'], filename)
+    conn = get_db_connection()
+    allowed = user_can_access_file(conn, filename)
+    conn.close()
+    if not allowed:
+        return "Not found", 404     # same answer for 'missing' and 'not yours'
+
+    imaging_path = os.path.join(app.config['IMAGING_FOLDER'], os.path.basename(filename))
     if os.path.exists(imaging_path):
-        return send_from_directory(app.config['IMAGING_FOLDER'], filename)
-        
-    # Fallback to main uploads folder (where chat files live)
-    upload_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        return send_from_directory(app.config['IMAGING_FOLDER'], os.path.basename(filename))
+    upload_path = os.path.join(app.config['UPLOAD_FOLDER'], os.path.basename(filename))
     if os.path.exists(upload_path):
-        return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
-            
-    print(f">>> [DICOM ALERT] File missing from both medical and chat folders: {filename}", flush=True)
+        return send_from_directory(app.config['UPLOAD_FOLDER'], os.path.basename(filename))
     return "Medical file not found. It may have been cleaned up by a server redeploy.", 404
 
 @app.route('/api/patient_images/<int:patient_id>')
 def api_patient_images(patient_id):
     if 'user_id' not in session:
         return jsonify({'success': False, 'message': 'Unauthorized'}), 401
-        
+
     conn = get_db_connection()
+    if get_accessible_patient(conn, patient_id) is None:
+        conn.close()
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
     images = db_execute(conn, 'SELECT * FROM medical_images WHERE patient_id = ? ORDER BY uploaded_at DESC', (patient_id,)).fetchall()
     conn.close()
     
@@ -1555,7 +1772,7 @@ def imaging_viewer(patient_id):
         return redirect(url_for('login'))
         
     conn = get_db_connection()
-    patient = db_execute(conn, 'SELECT * FROM patients WHERE id = ?', (patient_id,)).fetchone()
+    patient = get_accessible_patient(conn, patient_id)
     if not patient:
         conn.close()
         return "Patient not found", 404
@@ -1586,7 +1803,7 @@ def imaging_viewer(patient_id):
 
 @app.route('/analytics')
 def analytics_dashboard():
-    if 'user_id' not in session:
+    if 'user_id' not in session or session.get('profession') == 'Patient':
         return redirect(url_for('login'))
         
     conn = get_db_connection()
@@ -1701,7 +1918,10 @@ def chatbot_query():
         return jsonify({'success': False, 'error': 'Empty query'})
         
     try:
-        response = process_chatbot_query(user_query, session['user_id'], patient_id=patient_id)
+        _c = get_db_connection()
+        _allowed = accessible_patient_ids(_c)
+        _c.close()
+        response = process_chatbot_query(user_query, session['user_id'], patient_id=patient_id, allowed_patient_ids=_allowed)
         return jsonify({'success': True, 'response': response})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
@@ -1775,6 +1995,10 @@ def update_case_status(patient_id):
         status = 'Accepted'
         
     conn = get_db_connection()
+    _p = db_execute(conn, 'SELECT * FROM patients WHERE id = ?', (patient_id,)).fetchone()
+    if not _p or _p['specialist_type'] != session.get('profession') or _p['specialist_id'] not in (None, session['user_id']):
+        conn.close()
+        return redirect(url_for('specialist_dashboard'))
     db_execute(conn, 'UPDATE patients SET status = ?, specialist_id = ? WHERE id = ?', (status, session['user_id'], patient_id))
     
     # Notify rural doctor
@@ -1790,7 +2014,14 @@ def update_case_status(patient_id):
 
 @app.route('/uploads/<filename>')
 def uploaded_file(filename):
-    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+    conn = get_db_connection()
+    allowed = user_can_access_file(conn, filename)
+    conn.close()
+    if not allowed:
+        return "Not found", 404
+    return send_from_directory(app.config['UPLOAD_FOLDER'], os.path.basename(filename))
 
 @app.route('/chat/<int:patient_id>')
 def chat(patient_id):
@@ -1832,6 +2063,11 @@ def chat(patient_id):
 def upload_chat_attachment(patient_id):
     if 'user_id' not in session:
         return jsonify({'success': False, 'message': 'Unauthorized'}), 401
+    _c = get_db_connection()
+    _ok = get_accessible_patient(_c, patient_id) is not None
+    _c.close()
+    if not _ok:
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
         
     if 'file' not in request.files:
         return jsonify({'success': False, 'message': 'No file part'}), 400
@@ -1873,8 +2109,13 @@ def handle_disconnect():
 
 @socketio.on('join_room')
 def handle_join_room(data):
-    patient_id = data.get('patient_id')
-    if patient_id:
+    patient_id = (data or {}).get('patient_id')
+    if patient_id and 'user_id' in session:
+        conn = get_db_connection()
+        ok = get_accessible_patient(conn, patient_id) is not None
+        conn.close()
+        if not ok:
+            return
         room = f"patient_{patient_id}"
         join_room(room)
         print(f"User {session.get('user_id')} joined room {room}")
@@ -1896,7 +2137,16 @@ def handle_socket_message(data):
 
     if not all([patient_id, 'user_id' in session]) or (not message_text and not file_path):
         return
-        
+    _c = get_db_connection()
+    _ok = get_accessible_patient(_c, patient_id) is not None
+    _c.close()
+    if not _ok:
+        return
+    if message_text and len(message_text) > 5000:
+        message_text = message_text[:5000]
+    if file_path:
+        file_path = os.path.basename(file_path)
+
     sender_id = session['user_id']
     username = session.get('username')
     profession = session.get('profession')
@@ -1976,7 +2226,10 @@ def accept_case(patient_id):
     if not patient:
         conn.close()
         return jsonify({'success': False, 'message': 'Patient not found'}), 404
-        
+    if patient['specialist_type'] != session.get('profession') or patient['specialist_id'] not in (None, session['user_id']):
+        conn.close()
+        return jsonify({'success': False, 'message': 'This case is not assigned to your specialty'}), 403
+
     db_execute(conn, 'UPDATE patients SET status = ?, specialist_id = ? WHERE id = ?', ('Accepted', session['user_id'], patient_id))
     create_notification(patient['rural_doctor_id'], f"Case Accepted: {patient['patient_name']}", url_for('rural_dashboard'), patient_id=patient_id, conn=conn)
     if patient['patient_user_id']:
@@ -2142,6 +2395,9 @@ def generate_report(patient_id):
     
     conn = get_db_connection()
     patient = None
+    if get_accessible_patient(conn, patient_id) is None:
+        conn.close()
+        return "Not found", 404
     try:
         # Nuclear Tech: Try both columns simultaneously for maximum compatibility
         patient = db_execute(conn, 'SELECT id, report_file_path, report_file FROM patients WHERE id = ?', (patient_id,)).fetchone()
@@ -2186,7 +2442,13 @@ def api_generate_summary(patient_id):
     if 'user_id' not in session: return jsonify({'summary': "Unauthenticated"}), 401
     from backend.chatbot_logic import fetch_conversation_history, query_openai, is_ai_configured
     import json
-    
+
+    _c = get_db_connection()
+    _ok = get_accessible_patient(_c, patient_id) is not None
+    _c.close()
+    if not _ok:
+        return jsonify({'summary': "Unauthorized"}), 403
+
     try:
         messages = fetch_conversation_history(patient_id)
         if not messages: 
@@ -2215,47 +2477,13 @@ def api_analyze_scan(patient_id):
     if 'user_id' not in session or session.get('profession') == 'Patient':
         return jsonify({'success': False, 'message': 'Unauthorized. AI Analysis is for clinical professionals only.'}), 401
         
-    conn = get_db_connection()
-    patient = db_execute(conn, 'SELECT * FROM patients WHERE id = ?', (patient_id,)).fetchone()
-    
-    if not patient:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Patient not found'}), 404
-        
-    # Simulated AI logic: Predict stroke based on patient ID characteristics for consistent demo
-    # In a real app, this would send the DICOM file to a PyTorch/TensorFlow backend.
-    if patient_id % 2 == 0:
-        prediction = "Possible Stroke Detected"
-        severity = "High"
-        observations = "- Hyperdense middle cerebral artery sign observed.\n- Loss of insular ribbon.\n- Hypoattenuation in the basal ganglia."
-        recommendation = "Immediate neurology consult requires. Consider tPA evaluation or mechanical thrombectomy if within time window."
-    else:
-        prediction = "No major abnormality detected"
-        severity = "Low"
-        observations = "- Symmetrical ventricular system.\n- No midline shift.\n- Gray-white matter differentiation is preserved."
-        recommendation = "Routine follow-up as per clinical symptoms. No acute intervention required based on current imaging."
-        
-    report = f"Scan Type: MRI/CT Head\nObservations:\n{observations}\n\nDetected Condition: {prediction}\nSeverity: {severity}\nRecommendation: {recommendation}"
-    
-    # Simulated AI logic
-    if patient_id % 2 == 0:
-        prediction = "Possible Stroke Detected"
-    else:
-        prediction = "No major abnormality detected"
-        
-    report = f"Scan Analysis Result: {prediction}"
-    
-    db_execute(conn, 'UPDATE patients SET ai_prediction = ?, scan_analysis_report = ? WHERE id = ?', 
-                 (prediction, report, patient_id))
-    conn.commit()
-    conn.close()
-    
+    # SAFETY: this endpoint used to return a SIMULATED result (chosen by patient-ID parity) that looked like
+    # a real stroke diagnosis. Fake medical output is harmful and not allowed in a published health app,
+    # so it is disabled. Imaging must be interpreted by a qualified specialist.
     return jsonify({
-        'success': True, 
-        'prediction': prediction,
-        'report': report,
-        'severity': severity
-    })
+        'success': False,
+        'message': 'Automated scan analysis is not available. Please review the images with a qualified specialist.'
+    }), 501
 
 @app.route('/api/get_specialists/<specialty>')
 def get_specialists(specialty):
@@ -2268,6 +2496,8 @@ def get_specialists(specialty):
     
     doctor_list = [{'id': doc['id'], 'username': doc['username'], 'status': doc['status']} for doc in doctors]
     return jsonify({'success': True, 'doctors': doctor_list})
+
+safe_init_db()  # create tables + disable demo accounts at startup (after all helpers exist)
 
 if __name__ == '__main__':
     socketio.run(app, host='0.0.0.0', port=5000, debug=False)

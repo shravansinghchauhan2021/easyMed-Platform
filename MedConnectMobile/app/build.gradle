@@ -4,24 +4,33 @@ plugins {
 
 android {
     namespace 'com.shravan.easymedchoice'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.shravan.easymedchoice"
         minSdk 21
-        targetSdk 35
+        targetSdk 36
         versionCode 5
         versionName "1.4"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // SECURITY: signing passwords are read from keystore.properties (git-ignored), never stored in Git.
+    def keystoreProps = new Properties()
+    def keystoreFile = rootProject.file("keystore.properties")
+    if (keystoreFile.exists()) {
+        keystoreFile.withInputStream { keystoreProps.load(it) }
+    }
+
     signingConfigs {
         release {
-            storeFile file("release.keystore")
-            storePassword "easymed123"
-            keyAlias "easymed"
-            keyPassword "easymed123"
+            if (keystoreFile.exists()) {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
         }
     }
 
@@ -30,7 +39,7 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.release
+            if (keystoreFile.exists()) { signingConfig signingConfigs.release }
         }
     }
     compileOptions {

@@ -65,9 +65,15 @@ def get_db_connection():
         try:
             import psycopg2.extensions
             psycopg2.extensions.set_wait_callback(None)
-            return psycopg2.connect(DATABASE_URL, connect_timeout=5)
+            return psycopg2.connect(DATABASE_URL, connect_timeout=15)
         except Exception as e:
-            print(f">>> [DATABASE WARNING] PostgreSQL connection failed: {e}. Falling back to SQLite local database.", flush=True)
+            # SAFETY: never silently switch to an empty temporary SQLite file in production.
+            # That is how accounts and patient data seemed to "disappear" after every deploy.
+            if os.getenv('ALLOW_SQLITE_FALLBACK', '').lower() == 'true':
+                print(f">>> [DATABASE WARNING] PostgreSQL connection failed: {e}. Falling back to SQLite (dev only).", flush=True)
+            else:
+                print(f">>> [DATABASE ERROR] PostgreSQL connection failed: {e}", flush=True)
+                raise
     
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
@@ -742,14 +748,35 @@ def verify_otp(mobile, purpose, code):
 
 
 def deliver_otp(mobile, code, label):
-    """Send the OTP by SMS. Never logs the code unless explicit local-dev mode is on."""
-    response = send_sms(mobile, f"Your easyMed {label} OTP is: {code}. Valid for 5 minutes. Do not share it.")
+    """Send the OTP by SMS. Never logs the code unless explicit local-dev mode is on.
+
+    Tries Fast2SMS's dedicated OTP route first (pre-approved template, more
+    reliable delivery), then falls back to the Quick SMS route."""
+    response = send_otp_route(mobile, code)
+    if not (response and response.get('return')):
+        print(">>> [SMS] OTP route failed, trying Quick SMS route.", flush=True)
+        response = send_sms(mobile, f"Your easyMed {label} OTP is: {code}. Valid for 5 minutes. Do not share it.")
     if response and response.get('return'):
         return True
     if ALLOW_OTP_CONSOLE_FALLBACK:
         print(f">>> [DEV ONLY] OTP for {mobile}: {code}", flush=True)
         return True
     return False
+
+
+def send_otp_route(mobile_number, code):
+    """Fast2SMS dedicated OTP route (message text is 'Your OTP: <code>')."""
+    url = "https://www.fast2sms.com/dev/bulkV2"
+    payload = {"route": "otp", "variables_values": str(code), "numbers": mobile_number, "flash": 0}
+    headers = {"authorization": FAST2SMS_API_KEY, "Content-Type": "application/x-www-form-urlencoded"}
+    try:
+        response = requests.post(url, data=payload, headers=headers, timeout=8)
+        res_json = response.json()
+        print(f"\nFAST2SMS OTP-ROUTE RESPONSE: { {k: v for k, v in res_json.items() if k != 'request_id'} }\n", flush=True)
+        return res_json
+    except Exception as e:
+        print(f"Error sending OTP via OTP route: {e}", flush=True)
+        return None
 
 
 def disable_demo_accounts():

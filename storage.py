@@ -29,6 +29,31 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 _PREFIX = 'easymed'
 
 
+def _clean_env():
+    """Tolerate the usual copy/paste slips in the CLOUDINARY_URL value: surrounding spaces or line
+    breaks, quotes, or the label 'CLOUDINARY_URL=' pasted in front. Returns the cleaned value."""
+    v = os.getenv('CLOUDINARY_URL', '')
+    c = v.strip().strip('"\'').strip()
+    if c.upper().startswith('CLOUDINARY_URL='):
+        c = c.split('=', 1)[1].strip().strip('"\'').strip()
+    if c != v:
+        os.environ['CLOUDINARY_URL'] = c
+    return c
+
+
+def _diagnose(raw):
+    """Yes/no facts about the value, safe to log (never prints any part of it)."""
+    return {
+        'length': len(raw),
+        'starts_with_cloudinary://': raw.strip().startswith('cloudinary://'),
+        'has_label_prefix': raw.strip().upper().startswith('CLOUDINARY_URL='),
+        'has_whitespace_inside': any(ch.isspace() for ch in raw.strip()),
+        'has_angle_brackets': ('<' in raw or '>' in raw),
+        'has_at_sign': '@' in raw,
+        'has_colon_after_scheme': ':' in raw.replace('cloudinary://', '', 1),
+    }
+
+
 def enabled():
     return bool(os.getenv('CLOUDINARY_URL', '').strip())
 
@@ -42,10 +67,14 @@ def init(upload_dir, imaging_dir):
         print(">>> [STORAGE] CLOUDINARY_URL not set: files are kept on the local disk only "
               "(they are lost on redeploy).", flush=True)
         return False
+    raw = os.getenv('CLOUDINARY_URL', '')
+    _clean_env()
     try:
         import cloudinary
         cloudinary.config(secure=True)          # reads CLOUDINARY_URL from the environment
         cfg = cloudinary.config()
+        if any(ch in os.environ.get('CLOUDINARY_URL', '') for ch in '<> '):
+            raise ValueError("CLOUDINARY_URL still contains a placeholder (< >) or a space; paste the real values")
         if not (cfg.cloud_name and cfg.api_key and cfg.api_secret):
             raise ValueError("CLOUDINARY_URL is incomplete (needs cloud name, API key and secret)")
         _ready = True
@@ -53,6 +82,7 @@ def init(upload_dir, imaging_dir):
     except Exception as e:
         _ready = False
         print(f">>> [STORAGE] ERROR: could not configure Cloudinary: {e}", flush=True)
+        print(f">>> [STORAGE] value check (no secrets shown): {_diagnose(raw)}", flush=True)
     return _ready
 
 

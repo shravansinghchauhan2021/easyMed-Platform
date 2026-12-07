@@ -13,7 +13,7 @@ A telemedicine web platform that connects **rural doctors**, **specialists** and
 - **Roles:** Rural Doctor, Specialist (several specialties), Patient and a CDSS dashboard, each with its own dashboard and permissions
 - **Case workflow:** a rural doctor creates a patient case and picks a specialty; a specialist of that specialty accepts it; the case moves through pending, active and completed
 - **Real-time chat** per case (Socket.IO) with file attachments
-- **Medical imaging upload** (DICOM, EDF, images, PDF) and an image viewer
+- **Medical imaging upload** (DICOM, EDF, images, PDF) and an image viewer. Files are kept in private Cloudinary storage so they survive redeploys, and are served only to people on the case
 - **PDF reports and AI-generated case summaries**
 - **AI assistant / chatbot** (Google Gemini) that can look up the cases the logged-in user is allowed to see; voice input in the browser
 - **Notifications**, analytics page and case history
@@ -31,7 +31,7 @@ I audited the project and fixed what I found. The full list is in [SECURITY_CHAN
 
 ## Known limitations
 These are real and I list them on purpose:
-- Uploaded files are stored on the server disk, which Render wipes on every redeploy. A persistent disk or cloud storage is needed for production use.
+- Uploads are limited to 10 MB per file (Cloudinary free plan). If Cloudinary is not configured the app keeps files on the local disk only, and Render wipes that on every redeploy
 - No CSRF tokens (SameSite cookies reduce the risk); the login throttle is in memory
 - "Risk level" and "predicted condition" are simple keyword rules, **not** machine learning or clinical advice
 - The AI assistant sends the question and case details to Google Gemini
@@ -39,7 +39,7 @@ These are real and I list them on purpose:
 - Not published on Google Play: Google requires an organisation account for health apps
 
 ## Tech stack
-Python 3, Flask 3, Flask-SocketIO (Eventlet), gunicorn, PostgreSQL (psycopg2), SQLite for local development, ReportLab (PDF), Google Gemini, Fast2SMS, HTML/CSS/JavaScript, Android (Java WebView).
+Python 3, Flask 3, Flask-SocketIO (Eventlet), gunicorn, PostgreSQL (psycopg2), Cloudinary (private file storage), SQLite for local development, ReportLab (PDF), Google Gemini, Fast2SMS, HTML/CSS/JavaScript, Android (Java WebView).
 
 ## Run locally
 Requires Python 3.11+.
@@ -61,11 +61,12 @@ Open http://localhost:5000
 Production start command (as on Render): `gunicorn --worker-class eventlet -w 1 app:app`
 
 ### Environment variables
-See `.env.example` for the full list. Main ones: `SECRET_KEY`, `DATABASE_URL` (PostgreSQL), `FAST2SMS_API_KEY`, `GEMINI_API_KEY`, `ALLOWED_ORIGINS`.
+See `.env.example` for the full list. Main ones: `SECRET_KEY`, `DATABASE_URL` (PostgreSQL), `CLOUDINARY_URL` (private file storage), `FAST2SMS_API_KEY`, `GEMINI_API_KEY`, `ALLOWED_ORIGINS`.
 
 ## Project layout
 ```
 app.py                 routes, Socket.IO events, database, OTP, access control
+storage.py             durable private file storage (Cloudinary) with a local cache
 backend/chatbot_logic.py   AI assistant logic
 templates/ static/     pages and front-end assets
 MedConnectMobile/      Android WebView app

@@ -13,10 +13,11 @@
 - Privacy policy rewritten to match what the app actually does.
 - Android: target/compile SDK 36, allowBackup off, storage permissions trimmed, signing passwords read from keystore.properties (git-ignored).
 
+- Uploaded files (scans, reports, chat attachments) now survive redeploys: a private copy is stored in Cloudinary (`storage.py`, type "authenticated", so there is no public link) and is served only through the existing access-checked routes. Needs the `CLOUDINARY_URL` environment variable; uploads are limited to 10 MB per file on the free plan.
+
 ## Still true (not fixed by this update)
 - No CSRF tokens (SameSite=Lax cookies reduce the risk).
 - Login throttle is in memory: it resets on restart and works per server process (the app runs one worker).
-- Uploaded files are stored on the server disk. On Render they are lost on redeploy unless a persistent disk or cloud storage is used.
 - AI assistant sends questions and case details to Google Gemini / OpenAI (disclosed in the privacy policy).
 - "Risk level" and "predicted condition" come from simple keyword rules, not machine learning. Do not describe them as AI diagnosis.
 - No automated tests for the app itself, no clinical validation.

@@ -582,6 +582,11 @@ app.config['IMAGING_FOLDER'] = IMAGING_FOLDER
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(IMAGING_FOLDER, exist_ok=True)
 
+import storage   # durable copy of uploaded files (Cloudinary); no-op unless CLOUDINARY_URL is set
+if storage.init(UPLOAD_FOLDER, IMAGING_FOLDER):
+    # Cloudinary free plan accepts raw files up to 10 MB
+    app.config['MAX_CONTENT_LENGTH'] = storage.MAX_FILE_BYTES
+
 FAST2SMS_API_KEY = os.getenv('FAST2SMS_API_KEY', '').strip()
 SPECIALIST_ROLES = ['Neurologist', 'Cardiologist', 'Dermatologist', 'Oncologist', 'Nephrologist', 'Pulmonologist']
 
@@ -1118,9 +1123,8 @@ def delete_account():
                     if fname:
                         for folder in (app.config['UPLOAD_FOLDER'], app.config['IMAGING_FOLDER']):
                             fp = os.path.join(folder, os.path.basename(fname))
-                            if os.path.isfile(fp):
-                                try: os.remove(fp)
-                                except OSError: pass
+                            if os.path.isfile(fp) or storage.enabled():
+                                storage.remove(fp)      # deletes the local copy and the durable copy
             db_execute(conn, "DELETE FROM patients WHERE patient_user_id = ?", (user_id,))
             
         # 4. If Doctor, handle assigned patients (optional: could delete or unassign)
@@ -1597,7 +1601,9 @@ def add_patient():
             if file and allowed_file(file.filename):
                 filename = secure_filename(file.filename)
                 filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{filename}"
-                file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+                _p = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+                file.save(_p)
+                storage.push(_p)
                 report_file = filename
 
         # Robust Mobile Normalization: Link accounts even if formatting differs (spaces, +, dashes)
@@ -1649,7 +1655,9 @@ def add_patient():
                 if file and allowed_file(file.filename):
                     filename = secure_filename(file.filename)
                     filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{filename}"
-                    file.save(os.path.join(app.config['IMAGING_FOLDER'], filename))
+                    _p = os.path.join(app.config['IMAGING_FOLDER'], filename)
+                    file.save(_p)
+                    storage.push(_p)
                     
                     ext = filename.rsplit('.', 1)[1].lower() if '.' in filename else 'other'
                     modality = request.form.get('dicom_modality', 'CT Scan') if ext == 'dcm' else 'EEG' if ext in ['edf', 'csv'] else 'Other'
@@ -1723,7 +1731,9 @@ def upload_imaging(patient_id):
     if file and allowed_file(file.filename):
         filename = secure_filename(file.filename)
         filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{filename}"
-        file.save(os.path.join(app.config['IMAGING_FOLDER'], filename))
+        _p = os.path.join(app.config['IMAGING_FOLDER'], filename)
+        file.save(_p)
+        storage.push(_p)
         
         conn = get_db_connection()
         db_execute(conn,
@@ -1771,9 +1781,12 @@ def serve_medical_file(filename):
         return "Not found", 404     # same answer for 'missing' and 'not yours'
 
     imaging_path = os.path.join(app.config['IMAGING_FOLDER'], os.path.basename(filename))
+    upload_path = os.path.join(app.config['UPLOAD_FOLDER'], os.path.basename(filename))
+    if not os.path.exists(imaging_path) and not os.path.exists(upload_path):
+        # disk was wiped by a redeploy: restore from durable storage (imaging first, then general files)
+        storage.ensure_local(imaging_path) or storage.ensure_local(upload_path)
     if os.path.exists(imaging_path):
         return send_from_directory(app.config['IMAGING_FOLDER'], os.path.basename(filename))
-    upload_path = os.path.join(app.config['UPLOAD_FOLDER'], os.path.basename(filename))
     if os.path.exists(upload_path):
         return send_from_directory(app.config['UPLOAD_FOLDER'], os.path.basename(filename))
     return "Medical file not found. It may have been cleaned up by a server redeploy.", 404
@@ -2048,6 +2061,12 @@ def uploaded_file(filename):
     conn.close()
     if not allowed:
         return "Not found", 404
+    _p = os.path.join(app.config['UPLOAD_FOLDER'], os.path.basename(filename))
+    if not os.path.exists(_p):
+        # also try the imaging folder: stored files can live in either place
+        _ip = os.path.join(app.config['IMAGING_FOLDER'], os.path.basename(filename))
+        if not storage.ensure_local(_p) and (os.path.exists(_ip) or storage.ensure_local(_ip)):
+            return send_from_directory(app.config['IMAGING_FOLDER'], os.path.basename(filename))
     return send_from_directory(app.config['UPLOAD_FOLDER'], os.path.basename(filename))
 
 @app.route('/chat/<int:patient_id>')
@@ -2106,7 +2125,9 @@ def upload_chat_attachment(patient_id):
     if file and allowed_file(file.filename):
         filename = secure_filename(file.filename)
         filename = f"chat_{patient_id}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{filename}"
-        file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+        _p = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        file.save(_p)
+        storage.push(_p)
         return jsonify({'success': True, 'filename': filename})
     
     return jsonify({'success': False, 'message': 'File type not allowed'}), 400
@@ -2379,6 +2400,7 @@ def complete_case(patient_id):
         pdf_status = generate_pdf_report(patient_id, report_filename, final_diagnosis, recommendations)
         if not pdf_status:
             raise Exception("PDF Generation Engine failed to create the document on the server.")
+        storage.push(os.path.join(app.config['UPLOAD_FOLDER'], report_filename))
         
         # --- Step 3: Sync Report Filename ---
         try:
@@ -2460,6 +2482,7 @@ def generate_report(patient_id):
         # Security sanitize the path
         filename = os.path.basename(final_path)
         print(f">>> [DOWNLOAD-SUCCESS] Serving report: {filename}", flush=True)
+        storage.ensure_local(os.path.join(app.config['UPLOAD_FOLDER'], filename))
         return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
         
     return "Report file pointer is empty in database. Please re-complete the case.", 404

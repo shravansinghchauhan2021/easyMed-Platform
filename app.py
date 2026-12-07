@@ -248,9 +248,11 @@ def init_db():
             if is_postgres:
                 conn.rollback()
 
-    # Seed Demo Access Data
+    # Seed Demo Access Data (local development only: demo doctors must never exist on a real server,
+    # otherwise they appear in the specialist dropdown and cases get assigned to them)
     try:
-        seed_demo_data(conn)
+        if ENABLE_DEMO_ACCOUNTS:
+            seed_demo_data(conn)
     except Exception as e:
         print(f">>> [ERROR] Demo Seeding Failed: {e}", flush=True)
         traceback.print_exc()
@@ -784,17 +786,43 @@ def send_otp_route(mobile_number, code):
         return None
 
 
+DEMO_USERNAMES = ('demo_rural', 'demo_specialist', 'demo_patient', 'demo_cdss')
+
+
 def disable_demo_accounts():
-    """Demo logins with a published password must not exist in production."""
+    """Remove demo accounts and their fake data from a real server.
+
+    - demo-only cases (opened by a demo rural doctor) are deleted with their messages/images/notifications
+    - a REAL case that was assigned to a demo doctor is released (specialist_id = NULL), so any real
+      specialist of that specialty can see and accept it
+    - the demo users themselves are deleted
+    """
     try:
         conn = get_db_connection()
-        junk = generate_password_hash(secrets.token_hex(32))
-        for name in ('demo_rural', 'demo_specialist', 'demo_patient', 'demo_cdss'):
-            db_execute(conn, 'UPDATE users SET password = ? WHERE LOWER(username) = ?', (junk, name))
+        ids = [r['id'] for r in db_execute(
+            conn, 'SELECT id FROM users WHERE LOWER(username) IN (?, ?, ?, ?)', DEMO_USERNAMES).fetchall()]
+        if not ids:
+            conn.close()
+            return
+        ph = ','.join('?' * len(ids))
+        demo_cases = [r['id'] for r in db_execute(
+            conn, f'SELECT id FROM patients WHERE rural_doctor_id IN ({ph})', tuple(ids)).fetchall()]
+        for pid in demo_cases:
+            db_execute(conn, 'DELETE FROM messages WHERE patient_id = ?', (pid,))
+            db_execute(conn, 'DELETE FROM medical_images WHERE patient_id = ?', (pid,))
+            db_execute(conn, 'DELETE FROM notifications WHERE patient_id = ?', (pid,))
+            db_execute(conn, 'DELETE FROM patients WHERE id = ?', (pid,))
+        released = db_execute(conn, f'UPDATE patients SET specialist_id = NULL WHERE specialist_id IN ({ph})', tuple(ids))
+        db_execute(conn, f'UPDATE patients SET patient_user_id = NULL WHERE patient_user_id IN ({ph})', tuple(ids))
+        db_execute(conn, f'DELETE FROM messages WHERE sender_id IN ({ph})', tuple(ids))
+        db_execute(conn, f'DELETE FROM notifications WHERE user_id IN ({ph})', tuple(ids))
+        db_execute(conn, f'DELETE FROM users WHERE id IN ({ph})', tuple(ids))
         conn.commit()
         conn.close()
+        print(f">>> [CLEANUP] Removed {len(ids)} demo account(s) and {len(demo_cases)} demo case(s); "
+              f"cases assigned to a demo doctor were released to real specialists.", flush=True)
     except Exception as e:
-        print(f">>> [SECURITY] could not disable demo accounts: {e}", flush=True)
+        print(f">>> [SECURITY] could not remove demo accounts: {e}", flush=True)
 
 
 def send_sms(mobile_number, otp_message):
@@ -2543,6 +2571,8 @@ def get_specialists(specialty):
     conn = get_db_connection()
     doctors = db_execute(conn, 'SELECT id, username, status FROM users WHERE profession = ?', (specialty,)).fetchall()
     conn.close()
+    if not ENABLE_DEMO_ACCOUNTS:
+        doctors = [d for d in doctors if (d['username'] or '').lower() not in DEMO_USERNAMES]
     
     doctor_list = [{'id': doc['id'], 'username': doc['username'], 'status': doc['status']} for doc in doctors]
     return jsonify({'success': True, 'doctors': doctor_list})

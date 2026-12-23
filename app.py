@@ -2118,6 +2118,9 @@ def chat(patient_id):
         conn.close()
         flash('Unauthorized access.', 'error')
         return redirect(url_for('specialist_dashboard'))
+    elif not user_can_access_patient(conn, patient):     # patients: only their own case; any other role: never
+        conn.close()
+        return "Not found", 404
         
     messages = db_execute(conn, 'SELECT m.*, u.username, u.profession FROM messages m JOIN users u ON m.sender_id = u.id WHERE m.patient_id = ? ORDER BY m.timestamp ASC', (patient_id,)).fetchall()
     
@@ -2222,6 +2225,9 @@ def handle_socket_message(data):
         message_text = message_text[:5000]
     if file_path:
         file_path = os.path.basename(file_path)
+        # only a file uploaded to this same case (upload_chat_attachment names it chat_<case id>_...)
+        if not file_path.startswith(f"chat_{patient_id}_"):
+            return
 
     sender_id = session['user_id']
     username = session.get('username')
@@ -2286,7 +2292,7 @@ def mark_notifications_read():
         return jsonify({'success': False})
     
     conn = get_db_connection()
-    db_execute(conn, 'UPDATE notifications SET read_status = 1 WHERE user_id = ?', (session['user_id'],))
+    db_execute(conn, 'UPDATE notifications SET read_status = TRUE WHERE user_id = ?', (session['user_id'],))
     conn.commit()
     conn.close()
     

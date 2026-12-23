@@ -35,11 +35,19 @@ These are real and I list them on purpose:
 - No CSRF tokens (SameSite cookies reduce the risk); the login throttle is in memory
 - "Risk level" and "predicted condition" are simple keyword rules, **not** machine learning or clinical advice
 - The AI assistant sends the question and case details to Google Gemini
-- No automated tests for the app itself and no clinical validation: this is a portfolio project, not a medical device
+- No clinical validation: this is a portfolio project, not a medical device
 - Not published on Google Play: Google requires an organisation account for health apps
 
 ## Tech stack
 Python 3, Flask 3, Flask-SocketIO (Eventlet), gunicorn, PostgreSQL (psycopg2), Cloudinary (private file storage), SQLite for local development, ReportLab (PDF), Google Gemini, Fast2SMS, HTML/CSS/JavaScript, Android (Java WebView).
+
+## Run the tests
+The tests cover login, OTP, case access and the case flow. They use a temporary database and never contact the live site, SMS, Cloudinary or AI services.
+```
+pip install -r requirements-dev.txt
+python -m pytest tests
+```
+To run them on PostgreSQL, set `TEST_DATABASE_URL` to an empty test database first.
 
 ## Run locally
 Requires Python 3.11+.

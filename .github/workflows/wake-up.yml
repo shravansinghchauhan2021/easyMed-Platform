@@ -1,0 +1,18 @@
+name: Morning wake-up
+
+# The app stops pinging itself from 1 am to 7 am India time and goes to sleep (see is_night_pause in app.py).
+# This opens it again in the morning. It runs twice because GitHub can start scheduled jobs late or skip one.
+on:
+  schedule:
+    - cron: '35 1 * * *'   # 7:05 am India time
+    - cron: '35 2 * * *'   # 8:05 am India time
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: curl --fail --silent --show-error --max-time 90 --retry 2 --retry-all-errors https://easymed-platform.onrender.com/ping

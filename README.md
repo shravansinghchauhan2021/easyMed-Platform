@@ -18,7 +18,7 @@ A telemedicine web platform that connects **rural doctors**, **specialists** and
 - **AI assistant / chatbot** (Google Gemini) that can look up the cases the logged-in user is allowed to see; voice input in the browser
 - **Notifications**, analytics page and case history
 - **Mobile app:** an Android WebView wrapper in `MedConnectMobile/`
-- A keep-awake background pinger so the free Render instance does not sleep while in use
+- A keep-awake background pinger so the free Render instance does not sleep, with a pause from 1 am to 7 am India time to save free hours
 
 ## Security work (December 2026)
 I audited the project and fixed what I found. The full list is in [SECURITY_CHANGES.md](SECURITY_CHANGES.md). The main points:

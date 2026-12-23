@@ -487,7 +487,7 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 
 app = Flask(__name__)
 import secrets, hmac, hashlib, re
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 # SECURITY: the secret key signs login cookies. It must come from the environment and never be in Git.
 _secret = os.getenv('SECRET_KEY', '').strip()
@@ -527,8 +527,16 @@ def add_security_headers(resp):
     return resp
 
 # --- Self-Ping / Keep-Alive System ---
+INDIA_TIME = timezone(timedelta(hours=5, minutes=30))
+
+def is_night_pause(now=None):
+    """1 am to 7 am in India: let the app sleep, to save Render's free monthly hours.
+    A sleeping app cannot wake itself: .github/workflows/wake-up.yml wakes it in the morning."""
+    now = now or datetime.now(INDIA_TIME)
+    return 1 <= now.astimezone(INDIA_TIME).hour < 7
+
 def keep_alive(url):
-    """Pings the app every 10 minutes to prevent Render sleep mode"""
+    """Pings the app every 10 minutes to prevent Render sleep mode (except during the night pause)"""
     # Wait longer for app to fully boot on Render's slow free tier
     time.sleep(60)
     
@@ -537,6 +545,8 @@ def keep_alive(url):
         try:
             # Safer 10-minute interval (Render sleeps at 15m)
             time.sleep(10 * 60)
+            if is_night_pause():
+                continue
             # Use /ping endpoint to avoid heavy load
             ping_url = f"{url.rstrip('/')}/ping"
             requests.get(ping_url, timeout=15)

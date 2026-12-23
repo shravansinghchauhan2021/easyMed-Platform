@@ -51,7 +51,7 @@ The full list, including what is still open, is in `SECURITY_CHANGES.md`.
 - Uploads are limited to 10 MB per file.
 - No CSRF tokens (SameSite cookies reduce the risk); the login throttle is kept in memory.
 - Risk level and predicted condition shown on cases come from simple keyword rules.
-- No automated tests for the application itself and no clinical validation.
+- No clinical validation.
 
 ---
 *Updated on December 7, 2026*

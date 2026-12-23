@@ -20,4 +20,4 @@
 - Login throttle is in memory: it resets on restart and works per server process (the app runs one worker).
 - AI assistant sends questions and case details to Google Gemini / OpenAI (disclosed in the privacy policy).
 - "Risk level" and "predicted condition" come from simple keyword rules, not machine learning. Do not describe them as AI diagnosis.
-- No automated tests for the app itself, no clinical validation.
+- No clinical validation.

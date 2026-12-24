@@ -9,6 +9,7 @@
 - Login throttling (5 failures per 10 minutes), new session at login, no stack traces shown to users, password minimum 8 characters.
 - Session cookie HttpOnly + SameSite=Lax (+ Secure on Render), security headers, HSTS, no-store caching of patient pages, 50 MB upload limit, risky file types (zip, rar, video, office macros) rejected.
 - The fake "AI stroke detection" (result chosen by patient-ID parity) is disabled.
+- Live chat messages, usernames and AI answers can no longer run as code in someone's browser (XSS): `static/safe_html.js` escapes typed text and cleans AI answers with DOMPurify.
 - Account deletion now removes a patient's messages, images and uploaded files too.
 - Privacy policy rewritten to match what the app actually does.
 - Android: target/compile SDK 36, allowBackup off, storage permissions trimmed, signing passwords read from keystore.properties (git-ignored).

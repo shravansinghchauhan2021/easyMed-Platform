@@ -9,6 +9,8 @@
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
+    <script src="{{ url_for('static', filename='safe_html.js') }}"></script>
     <!-- Custom Dashboard CSS -->
     <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
     
@@ -445,7 +447,7 @@
                         {% if not messages %}
                             <div class="text-center mt-5">
                                 <div class="bg-white d-inline-block p-3 rounded-pill shadow-sm border text-muted small fw-bold">
-                                    <i class="fa-solid fa-lock me-2"></i>End-to-End Encrypted Consultation Started
+                                    <i class="fa-solid fa-lock me-2"></i>Secure Consultation Started
                                 </div>
                             </div>
                         {% endif %}
@@ -594,7 +596,7 @@
             if (!isMine) {
                 html += `
                     <div class="message-meta mb-1 ms-2">
-                        Dr. ${data.username} (${data.profession})
+                        Dr. ${escapeHtml(data.username)} (${escapeHtml(data.profession)})
                     </div>
                 `;
             }
@@ -602,11 +604,11 @@
             html += `<div class="message-bubble ${bubbleColorClass} shadow-sm">`;
             
             if (data.message) {
-                html += `<div class="mb-1">${data.message}</div>`;
+                html += `<div class="mb-1">${escapeHtml(data.message)}</div>`;
             }
             
             if (data.file_path) {
-                const filePath = `/uploads/${data.file_path}`;
+                const filePath = `/uploads/${encodeURIComponent(data.file_path)}`;
                 const isImage = data.file_path.toLowerCase().match(/\.(jpg|jpeg|png|gif)$/);
                 
                 html += `<div class="attachment-box mt-2">`;
@@ -615,7 +617,7 @@
                 } else if (data.file_path.toLowerCase().endsWith('.dcm')) {
                     html += `
                         <div class="d-flex flex-column gap-2">
-                            <a href="/imaging_viewer/${patientId}?file_path=${data.file_path}" target="_blank" class="btn btn-sm btn-info text-white border-0 w-100 text-start py-2 fw-bold">
+                            <a href="/imaging_viewer/${patientId}?file_path=${encodeURIComponent(data.file_path)}" target="_blank" class="btn btn-sm btn-info text-white border-0 w-100 text-start py-2 fw-bold">
                                 <i class="fa-solid fa-microscope me-2"></i>Open in Medical Viewer
                             </a>
                             <a href="${filePath}" target="_blank" class="btn btn-sm btn-light border w-100 text-start py-2">
@@ -637,7 +639,7 @@
 
             html += `
                 <div class="message-meta mt-1 ${isMine ? 'me-2' : 'ms-2'}">
-                    ${data.timestamp}
+                    ${escapeHtml(data.timestamp)}
                 </div>
             </div>`;
 
@@ -745,7 +747,7 @@
                 .then(res => res.json())
                 .then(data => {
                     if (data.summary) {
-                        summaryArea.innerHTML = marked.parse(data.summary);
+                        summaryArea.innerHTML = renderMarkdown(data.summary);
                     } else {
                         summaryArea.innerText = "Summary not available.";
                     }

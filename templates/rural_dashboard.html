@@ -9,6 +9,8 @@
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
+    <script src="{{ url_for('static', filename='safe_html.js') }}"></script>
     <!-- Custom Dashboard CSS -->
     <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='dashboard_enhancements.css') }}">
@@ -555,7 +557,7 @@
                 
                 if (data.success && data.doctors.length > 0) {
                     select.innerHTML = data.doctors.map(d => 
-                        `<option value="${d.id}">${d.status === 'Online' ? '🟢' : '⚪'} Dr. ${d.username} (${d.status})</option>`
+                        `<option value="${d.id}">${d.status === 'Online' ? '🟢' : '⚪'} Dr. ${escapeHtml(d.username)} (${escapeHtml(d.status)})</option>`
                     ).join('');
                 } else {
                     select.innerHTML = '<option value="">No specialists found for this type</option>';
@@ -597,7 +599,7 @@
                     const suggestionBox = document.getElementById('aiSuggestionBox');
                     const suggestionText = document.getElementById('aiSuggestionText');
                     suggestionBox.classList.remove('d-none');
-                    suggestionText.innerHTML = marked.parse(data.reason);
+                    suggestionText.innerHTML = renderMarkdown(data.reason);
                     
                     // Highlight the box
                     document.getElementById('aiSuggestionBox').classList.add('animate__animated', 'animate__flash');
@@ -827,7 +829,7 @@
                 const suggestionBox = document.getElementById('aiSuggestionBox');
                 const suggestionText = document.getElementById('aiSuggestionText');
                 suggestionBox.classList.remove('d-none');
-                suggestionText.innerHTML = marked.parse(data.reason);
+                suggestionText.innerHTML = renderMarkdown(data.reason);
             }
         } catch (err) { console.error(err); } 
         finally { btn.innerHTML = '<i class="fa-solid fa-wand-magic-sparkles"></i> Auto Suggest'; btn.disabled = false; }

@@ -87,17 +87,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const msg = document.createElement('div');
         msg.className = role === 'user' ? 'user-msg shadow-sm' : 'bot-msg shadow-sm';
         
-        let processedText = "";
-        if (typeof marked !== 'undefined' && typeof marked.parse === 'function') {
-            processedText = marked.parse(text);
-        } else {
-            // Simple Markdown-ish highlighting fallback
-            processedText = text.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-            processedText = processedText.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank" class="text-primary fw-bold">$1</a>');
-            processedText = processedText.replace(/\n/g, '<br>');
-        }
-        
-        msg.innerHTML = processedText;
+        msg.innerHTML = renderMarkdown(text);
         messages.appendChild(msg);
         messages.scrollTop = messages.scrollHeight;
     }

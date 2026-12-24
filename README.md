@@ -2,8 +2,6 @@
 
 A telemedicine web platform that connects **rural doctors**, **specialists** and **patients** around a shared case: the rural doctor opens a case, a specialist of the right specialty accepts it, and both discuss it in real-time chat with scans, reports and files attached. Built with **Flask, Flask-SocketIO and PostgreSQL**, with an Android WebView wrapper.
 
-> Built with AI-assisted development (ChatGPT and Antigravity). The product ideas, workflow and customisation are mine; I reviewed, hardened and deployed the code myself, including a security pass described below.
-
 ## Live demo
 - Web app: https://easymed-platform.onrender.com
 - Runs on Render (free plan) with a Neon PostgreSQL database. The free plan sleeps after inactivity, so the first request can take about a minute.

@@ -4,7 +4,7 @@
 **GitHub:** [easyMed-Platform](https://github.com/shravansinghchauhan2021/easyMed-Platform)  
 **Deployment:** [easymed-platform.onrender.com](https://easymed-platform.onrender.com)
 
-> easyMed is a demonstration / portfolio project. It does not give medical advice, has not been clinically validated and must not be used for real diagnosis or treatment decisions. Parts of it were built with AI-assisted development tools (ChatGPT, Antigravity).
+> easyMed is a demonstration / portfolio project. It does not give medical advice, has not been clinically validated and must not be used for real diagnosis or treatment decisions.
 
 ---
 
